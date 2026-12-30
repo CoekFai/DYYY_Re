@@ -7,9 +7,113 @@
 #import <Photos/Photos.h>
 #import <objc/runtime.h>
 
+#import "DYYYConstants.h"
 #import "DYYYToast.h"
 #import "DYYYUtils.h"
 
+
+static NSString *DYYYAuthorProfileURL(AWEUserModel *author) {
+    if (!author) {
+        return nil;
+    }
+
+    if ([author respondsToSelector:@selector(secUserID)]) {
+        NSString *secUserID = author.secUserID;
+        if ([secUserID isKindOfClass:[NSString class]] && secUserID.length > 0) {
+            return [NSString stringWithFormat:@"https://www.douyin.com/user/%@", secUserID];
+        }
+    }
+
+    return nil;
+}
+
+static NSString *DYYYCompactAlbumURL(NSString *rawURL) {
+    if (![rawURL isKindOfClass:[NSString class]] || rawURL.length == 0) {
+        return nil;
+    }
+
+    NSURLComponents *components = [NSURLComponents componentsWithString:rawURL];
+    NSString *scheme = components.scheme.lowercaseString;
+    NSString *host = components.host.lowercaseString;
+    NSString *path = components.percentEncodedPath.length > 0 ? components.percentEncodedPath : components.path;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+        return nil;
+    }
+    if (host.length == 0 || path.length == 0 || ![path hasPrefix:@"/"]) {
+        return nil;
+    }
+
+    // 只保留协议、域名和路径，明确丢弃 query 与 fragment，避免把分享追踪参数写入相册。
+    return [NSString stringWithFormat:@"%@://%@%@", scheme, host, path];
+}
+
+static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NSString *authorProfileURL, NSString *workURL) {
+    if (!awemeModel) {
+        return nil;
+    }
+
+    NSMutableArray<NSString *> *fields = [NSMutableArray array];
+    AWEUserModel *author = awemeModel.author;
+    NSString *nickname = author.nickname;
+    if ([nickname isKindOfClass:[NSString class]] && nickname.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"抖音作者：%@", nickname]];
+    }
+
+    NSString *displayID = nil;
+    if ([author respondsToSelector:@selector(uniqueIDForShow)]) {
+        displayID = [author uniqueIDForShow];
+    }
+    if (![displayID isKindOfClass:[NSString class]] || displayID.length == 0) {
+        if ([author respondsToSelector:@selector(tiktokDisplayID)]) {
+            displayID = [author tiktokDisplayID];
+        }
+    }
+    if (![displayID isKindOfClass:[NSString class]] || displayID.length == 0) {
+        displayID = author.shortID;
+    }
+    if ([displayID isKindOfClass:[NSString class]] && displayID.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"作者 ID：%@", displayID]];
+    }
+
+    NSString *resolvedAuthorProfileURL = authorProfileURL.length > 0 ? authorProfileURL : DYYYAuthorProfileURL(author);
+    if ([resolvedAuthorProfileURL isKindOfClass:[NSString class]] && resolvedAuthorProfileURL.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"作者主页：%@", resolvedAuthorProfileURL]];
+    }
+
+    NSString *caption = nil;
+    if ([awemeModel respondsToSelector:@selector(caption)]) {
+        caption = awemeModel.caption;
+    }
+    if (![caption isKindOfClass:[NSString class]] || caption.length == 0) {
+        caption = awemeModel.descriptionString;
+    }
+    if ([caption isKindOfClass:[NSString class]] && caption.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"作品文案：%@", caption]];
+    }
+
+    NSString *resolvedWorkURL = DYYYCompactAlbumURL(workURL.length > 0 ? workURL : awemeModel.shareURL);
+    if ([resolvedWorkURL isKindOfClass:[NSString class]] && resolvedWorkURL.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"作品链接：%@", resolvedWorkURL]];
+    }
+
+    NSNumber *createTime = awemeModel.createTime;
+    if ([createTime isKindOfClass:[NSNumber class]] && createTime.doubleValue > 0) {
+        static NSDateFormatter *formatter = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+          formatter = [[NSDateFormatter alloc] init];
+          formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+          formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        });
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:createTime.doubleValue];
+        [fields addObject:[NSString stringWithFormat:@"发布时间：%@", [formatter stringFromDate:date]]];
+    }
+
+    if (fields.count == 0) {
+        return nil;
+    }
+    return [fields componentsJoinedByString:@"\n"];
+}
 
 @interface DYYYManager () {
     AVAssetExportSession *session;
@@ -19,6 +123,13 @@
     dispatch_queue_t queue;
     dispatch_group_t group;
 }
+
++ (NSURL *)temporaryImageURLByEmbeddingDescription:(NSString *)albumDescription intoImageAtURL:(NSURL *)imageURL;
++ (void)writeDescription:(NSString *)albumDescription toVideoAtURL:(NSURL *)videoURL completion:(void (^)(NSURL *outputURL))completion;
++ (NSArray<AVMetadataItem *> *)metadataItemsByAppendingDescription:(NSString *)albumDescription toItems:(NSArray<AVMetadataItem *> *)items;
++ (NSString *)currentAlbumDescription;
+- (void)saveLivePhoto:(NSString *)imageSourcePath videoUrl:(NSString *)videoSourcePath albumDescription:(NSString *)albumDescription;
++ (void)createAssetAtURL:(NSURL *)assetURL mediaType:(MediaType)mediaType originalURL:(NSURL *)originalURL temporaryURL:(NSURL *)temporaryURL reportResult:(void (^)(BOOL success))reportResult;
 @end
 
 @interface DYYYManager () <NSURLSessionDownloadDelegate>
@@ -29,6 +140,10 @@
 @property(nonatomic, strong) NSMutableDictionary<NSString *, void (^)(BOOL success, NSURL *fileURL)> *completionBlocks;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *mediaTypeMap;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *filePathToDownloadID;
+
+// 相册说明文字：入口在弹出菜单时写入当前作品信息，下载开始时取走一份
+@property(nonatomic, copy) NSString *pendingAlbumDescription;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *albumDescriptionMap;
 
 // 批量下载相关属性
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *downloadToBatchMap;                                                 // 下载ID到批量ID的映射
@@ -62,6 +177,7 @@
         _completionBlocks = [NSMutableDictionary dictionary];
         _mediaTypeMap = [NSMutableDictionary dictionary];
         _filePathToDownloadID = [NSMutableDictionary dictionary];
+        _albumDescriptionMap = [NSMutableDictionary dictionary];
 
         // 初始化批量下载相关字典
         _downloadToBatchMap = [NSMutableDictionary dictionary];
@@ -74,7 +190,41 @@
     return self;
 }
 
++ (NSString *)albumDescriptionForAwemeModel:(AWEAwemeModel *)awemeModel {
+    if (!awemeModel) {
+        return nil;
+    }
+
+    return DYYYAlbumDescriptionForAwemeModel(awemeModel,
+                                             DYYYAuthorProfileURL(awemeModel.author),
+                                             DYYYCompactAlbumURL(awemeModel.shareURL));
+}
+
++ (void)setAlbumDescriptionContextWithAwemeModel:(AWEAwemeModel *)awemeModel {
+    // 键不存在按关闭处理：默认不向相册写入作品说明，用户可在设置中主动开启。
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:DYYY_ALBUM_MEDIA_DESCRIPTION_KEY];
+    BOOL enabled = stored ? [stored boolValue] : NO;
+    DYYYManager *manager = [DYYYManager shared];
+    NSString *authorProfileURL = DYYYAuthorProfileURL(awemeModel.author);
+    NSString *workURL = DYYYCompactAlbumURL(awemeModel.shareURL);
+
+    @synchronized(manager) {
+        manager.pendingAlbumDescription = enabled ? DYYYAlbumDescriptionForAwemeModel(awemeModel, authorProfileURL, workURL) : nil;
+    }
+}
+
++ (NSString *)currentAlbumDescription {
+    DYYYManager *manager = [DYYYManager shared];
+    @synchronized(manager) {
+        return manager.pendingAlbumDescription;
+    }
+}
+
 + (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType completion:(void (^)(BOOL success))completion {
+    [self saveMedia:mediaURL mediaType:mediaType albumDescription:[self currentAlbumDescription] completion:completion];
+}
+
++ (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType albumDescription:(NSString *)albumDescription completion:(void (^)(BOOL success))completion {
     if (mediaType == MediaTypeAudio) {
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -176,30 +326,415 @@
           return;
       }
 
-      [[PHPhotoLibrary sharedPhotoLibrary]
-          performChanges:^{
-            if (mediaType == MediaTypeVideo) {
-                [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:mediaURL];
-            } else {
+      if (albumDescription.length == 0) {
+          [self createAssetAtURL:mediaURL mediaType:mediaType originalURL:mediaURL temporaryURL:nil reportResult:reportResult];
+          return;
+      }
+
+      // 相册说明只能来自文件自身元数据，先写带说明的副本再入库；写失败用原件。
+      if (mediaType == MediaTypeVideo) {
+          [self writeDescription:albumDescription
+                    toVideoAtURL:mediaURL
+                      completion:^(NSURL *decoratedURL) {
+                        NSURL *assetURL = decoratedURL ?: mediaURL;
+                        [self createAssetAtURL:assetURL mediaType:mediaType originalURL:mediaURL temporaryURL:decoratedURL reportResult:reportResult];
+                      }];
+          return;
+      }
+
+      NSURL *decoratedURL = [self temporaryImageURLByEmbeddingDescription:albumDescription intoImageAtURL:mediaURL];
+      NSURL *assetURL = decoratedURL ?: mediaURL;
+      [self createAssetAtURL:assetURL mediaType:mediaType originalURL:mediaURL temporaryURL:decoratedURL reportResult:reportResult];
+    }];
+}
+
++ (void)createAssetAtURL:(NSURL *)assetURL
+               mediaType:(MediaType)mediaType
+             originalURL:(NSURL *)originalURL
+            temporaryURL:(NSURL *)temporaryURL
+            reportResult:(void (^)(BOOL success))reportResult;
+
+@end
+
+@interface DYYYManager () <NSURLSessionDownloadDelegate>
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDownloadTask *> *downloadTasks;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, DYYYToast *> *progressViews;
+@property(nonatomic, strong) NSOperationQueue *downloadQueue;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *taskProgressMap;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, void (^)(BOOL success, NSURL *fileURL)> *completionBlocks;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *mediaTypeMap;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *filePathToDownloadID;
+
+// 相册说明文字：由长按面板等入口在弹出菜单时写入当前作品的信息，下载开始时取走一份，
+// 之后即使用户已经翻到别的作品，这次下载存进相册的说明也仍是它自己的。
+@property(nonatomic, copy) NSString *pendingAlbumDescription;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *albumDescriptionMap;  // 下载ID到说明文字的映射
+
+// 批量下载相关属性
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *downloadToBatchMap;                                                 // 下载ID到批量ID的映射
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *batchCompletedCountMap;                                             // 批量ID到已完成数量的映射
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *batchSuccessCountMap;                                               // 批量ID到成功数量的映射
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *batchTotalCountMap;                                                 // 批量ID到总数量的映射
+@property(nonatomic, strong) NSMutableDictionary<NSString *, void (^)(NSInteger current, NSInteger total)> *batchProgressBlocks;              // 批量进度回调
+@property(nonatomic, strong) NSMutableDictionary<NSString *, void (^)(NSInteger successCount, NSInteger totalCount)> *batchCompletionBlocks;  // 批量完成回调
+@end
+
+@implementation DYYYManager
+
++ (instancetype)shared {
+    static DYYYManager *sharedInstance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+      sharedInstance = [[self alloc] init];
+    });
+    return sharedInstance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _fileLinks = [NSMutableDictionary dictionary];
+        _downloadTasks = [NSMutableDictionary dictionary];
+        _progressViews = [NSMutableDictionary dictionary];
+        _downloadQueue = [[NSOperationQueue alloc] init];
+        _downloadQueue.maxConcurrentOperationCount = 3;
+        _taskProgressMap = [NSMutableDictionary dictionary];
+        _completionBlocks = [NSMutableDictionary dictionary];
+        _mediaTypeMap = [NSMutableDictionary dictionary];
+        _filePathToDownloadID = [NSMutableDictionary dictionary];
+        _albumDescriptionMap = [NSMutableDictionary dictionary];
+
+        // 初始化批量下载相关字典
+        _downloadToBatchMap = [NSMutableDictionary dictionary];
+        _batchCompletedCountMap = [NSMutableDictionary dictionary];
+        _batchSuccessCountMap = [NSMutableDictionary dictionary];
+        _batchTotalCountMap = [NSMutableDictionary dictionary];
+        _batchProgressBlocks = [NSMutableDictionary dictionary];
+        _batchCompletionBlocks = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
++ (NSString *)albumDescriptionForAwemeModel:(AWEAwemeModel *)awemeModel {
+    if (!awemeModel) {
+        return nil;
+    }
+
+    return DYYYAlbumDescriptionForAwemeModel(awemeModel,
+                                             DYYYAuthorProfileURL(awemeModel.author),
+                                             DYYYCompactAlbumURL(awemeModel.shareURL));
+}
+
++ (void)setAlbumDescriptionContextWithAwemeModel:(AWEAwemeModel *)awemeModel {
+    // 键不存在按关闭处理：默认不向相册写入作品说明，用户可在设置中主动开启。
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:DYYY_ALBUM_MEDIA_DESCRIPTION_KEY];
+    BOOL enabled = stored ? [stored boolValue] : NO;
+    DYYYManager *manager = [DYYYManager shared];
+    NSString *authorProfileURL = DYYYAuthorProfileURL(awemeModel.author);
+    NSString *workURL = DYYYCompactAlbumURL(awemeModel.shareURL);
+
+    @synchronized(manager) {
+        manager.pendingAlbumDescription = enabled ? DYYYAlbumDescriptionForAwemeModel(awemeModel, authorProfileURL, workURL) : nil;
+    }
+}
+
++ (NSString *)currentAlbumDescription {
+    DYYYManager *manager = [DYYYManager shared];
+    @synchronized(manager) {
+        return manager.pendingAlbumDescription;
+    }
+}
+
++ (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType completion:(void (^)(BOOL success))completion {
+    [self saveMedia:mediaURL mediaType:mediaType albumDescription:[self currentAlbumDescription] completion:completion];
+}
+
++ (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType albumDescription:(NSString *)albumDescription completion:(void (^)(BOOL success))completion {
+    if (mediaType == MediaTypeAudio) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              completion(NO);
+            });
+        }
+        return;
+    }
+
+    [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+      if (status != PHAuthorizationStatusAuthorized) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [DYYYUtils showToast:@"请允许访问相册权限后重试"];
+            [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+            [[DYYYManager shared] finalizeDownloadWithFileURL:mediaURL success:NO];
+            if (completion) {
+                completion(NO);
+            }
+          });
+          return;
+      }
+
+      void (^reportResult)(BOOL) = ^(BOOL success) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [[DYYYManager shared] finalizeDownloadWithFileURL:mediaURL success:success];
+            if (completion) {
+                completion(success);
+            }
+          });
+      };
+
+      if (mediaType == MediaTypeHeic) {
+          NSString *actualFormat = [DYYYUtils detectFileFormat:mediaURL];
+
+          if ([actualFormat isEqualToString:@"webp"]) {
+              [DYYYUtils convertWebpToGifSafely:mediaURL
+                                     completion:^(NSURL *gifURL, BOOL success) {
+                                  if (success && gifURL) {
+                                      [DYYYUtils saveGifToPhotoLibrary:gifURL
+                                                            completion:^(BOOL gifSuccess) {
+                                                         [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+                                                         reportResult(gifSuccess);
+                                                       }];
+                                  } else {
+                                      dispatch_async(dispatch_get_main_queue(), ^{
+                                        [DYYYUtils showToast:@"转换失败"];
+                                        [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+                                        reportResult(NO);
+                                      });
+                                  }
+                                }];
+              return;
+          }
+
+          if ([actualFormat isEqualToString:@"heic"] || [actualFormat isEqualToString:@"heif"]) {
+              [DYYYUtils convertHeicToGif:mediaURL
+                               completion:^(NSURL *gifURL, BOOL success) {
+                            if (success && gifURL) {
+                                [DYYYUtils saveGifToPhotoLibrary:gifURL
+                                                      completion:^(BOOL gifSuccess) {
+                                                   [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+                                                   reportResult(gifSuccess);
+                                                 }];
+                            } else {
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                  [DYYYUtils showToast:@"转换失败"];
+                                  [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+                                  reportResult(NO);
+                                });
+                            }
+                          }];
+              return;
+          }
+
+          if ([actualFormat isEqualToString:@"gif"]) {
+              [DYYYUtils saveGifToPhotoLibrary:mediaURL
+                                    completion:^(BOOL gifSuccess) {
+                                 reportResult(gifSuccess);
+                               }];
+              return;
+          }
+
+          [[PHPhotoLibrary sharedPhotoLibrary]
+              performChanges:^{
                 UIImage *image = [UIImage imageWithContentsOfFile:mediaURL.path];
                 if (image) {
                     [PHAssetChangeRequest creationRequestForAssetFromImage:image];
                 }
-            }
-          }
-          completionHandler:^(BOOL success, NSError *_Nullable error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-              if (!success) {
-                  [DYYYUtils showToast:@"保存失败"];
               }
-              [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
-              reportResult(success);
-            });
-          }];
+              completionHandler:^(BOOL success, NSError *_Nullable error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!success) {
+                      [DYYYUtils showToast:@"保存失败"];
+                  }
+                  [[NSFileManager defaultManager] removeItemAtPath:mediaURL.path error:nil];
+                  reportResult(success);
+                });
+              }];
+          return;
+      }
+
+      if (albumDescription.length == 0) {
+          [self createAssetAtURL:mediaURL mediaType:mediaType originalURL:mediaURL temporaryURL:nil reportResult:reportResult];
+          return;
+      }
+
+      // 相册里能显示的说明只能来自文件自身的元数据，PhotoKit 没有建完资产再补说明的接口，
+      // 所以先写一份带说明的副本，用副本建资产。写不成就用原件，宁可没说明也要存进相册。
+      if (mediaType == MediaTypeVideo) {
+          [self writeDescription:albumDescription
+                    toVideoAtURL:mediaURL
+                      completion:^(NSURL *decoratedURL) {
+                        NSURL *assetURL = decoratedURL ?: mediaURL;
+                        [self createAssetAtURL:assetURL mediaType:mediaType originalURL:mediaURL temporaryURL:decoratedURL reportResult:reportResult];
+                      }];
+          return;
+      }
+
+      NSURL *decoratedURL = [self temporaryImageURLByEmbeddingDescription:albumDescription intoImageAtURL:mediaURL];
+      NSURL *assetURL = decoratedURL ?: mediaURL;
+      [self createAssetAtURL:assetURL mediaType:mediaType originalURL:mediaURL temporaryURL:decoratedURL reportResult:reportResult];
     }];
 }
 
++ (void)createAssetAtURL:(NSURL *)assetURL
+               mediaType:(MediaType)mediaType
+             originalURL:(NSURL *)originalURL
+            temporaryURL:(NSURL *)temporaryURL
+            reportResult:(void (^)(BOOL success))reportResult {
+    [[PHPhotoLibrary sharedPhotoLibrary]
+        performChanges:^{
+          // 按文件原样入库，文件里嵌好的说明才能留住；从 UIImage 建资产会重新编码并丢掉元数据。
+          PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+          PHAssetResourceType resourceType = (mediaType == MediaTypeVideo) ? PHAssetResourceTypeVideo : PHAssetResourceTypePhoto;
+          [request addResourceWithType:resourceType fileURL:assetURL options:nil];
+        }
+        completionHandler:^(BOOL success, NSError *_Nullable error) {
+          if (!success && mediaType != MediaTypeVideo) {
+              // 少数图片的实际编码与扩展名不符，按文件入库会被 PhotoKit 拒；退回解码后再存。
+              UIImage *image = [UIImage imageWithContentsOfFile:assetURL.path];
+              if (image) {
+                  [[PHPhotoLibrary sharedPhotoLibrary]
+                      performChanges:^{
+                        [PHAssetChangeRequest creationRequestForAssetFromImage:image];
+                      }
+                      completionHandler:^(BOOL retrySuccess, NSError *_Nullable retryError) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                          if (!retrySuccess) {
+                              [DYYYUtils showToast:@"保存失败"];
+                          }
+                          if (temporaryURL) {
+                              [[NSFileManager defaultManager] removeItemAtPath:temporaryURL.path error:nil];
+                          }
+                          [[NSFileManager defaultManager] removeItemAtPath:originalURL.path error:nil];
+                          reportResult(retrySuccess);
+                        });
+                      }];
+                  return;
+              }
+          }
+
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (!success) {
+                [DYYYUtils showToast:@"保存失败"];
+            }
+            if (temporaryURL) {
+                [[NSFileManager defaultManager] removeItemAtPath:temporaryURL.path error:nil];
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:originalURL.path error:nil];
+            reportResult(success);
+          });
+        }];
+}
+
++ (NSURL *)temporaryImageURLByEmbeddingDescription:(NSString *)albumDescription intoImageAtURL:(NSURL *)imageURL {
+    if (albumDescription.length == 0 || !imageURL) {
+        return nil;
+    }
+
+    CGImageSourceRef source = CGImageSourceCreateWithURL((CFURLRef)imageURL, NULL);
+    if (!source) {
+        return nil;
+    }
+
+    CFStringRef sourceType = CGImageSourceGetType(source);
+    NSString *outputName = [NSString stringWithFormat:@"dyyy_desc_%@.%@", [NSUUID UUID].UUIDString, imageURL.pathExtension.length > 0 ? imageURL.pathExtension : @"jpg"];
+    NSURL *outputURL = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:outputName];
+
+    CGImageDestinationRef destination = CGImageDestinationCreateWithURL((CFURLRef)outputURL, sourceType ?: kUTTypeJPEG, 1, NULL);
+    if (!destination) {
+        CFRelease(source);
+        return nil;
+    }
+
+    NSDictionary *existingProperties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    NSMutableDictionary *properties = existingProperties ? [existingProperties mutableCopy] : [NSMutableDictionary dictionary];
+
+    NSMutableDictionary *tiff = [properties[(NSString *)kCGImagePropertyTIFFDictionary] mutableCopy] ?: [NSMutableDictionary dictionary];
+    tiff[(NSString *)kCGImagePropertyTIFFImageDescription] = albumDescription;
+    properties[(NSString *)kCGImagePropertyTIFFDictionary] = tiff;
+
+    NSMutableDictionary *iptc = [properties[(NSString *)kCGImagePropertyIPTCDictionary] mutableCopy] ?: [NSMutableDictionary dictionary];
+    iptc[(NSString *)kCGImagePropertyIPTCCaptionAbstract] = albumDescription;
+    properties[(NSString *)kCGImagePropertyIPTCDictionary] = iptc;
+
+    NSMutableDictionary *exif = [properties[(NSString *)kCGImagePropertyExifDictionary] mutableCopy] ?: [NSMutableDictionary dictionary];
+    exif[(NSString *)kCGImagePropertyExifUserComment] = albumDescription;
+    properties[(NSString *)kCGImagePropertyExifDictionary] = exif;
+
+    CGImageDestinationAddImageFromSource(destination, source, 0, (CFDictionaryRef)properties);
+    BOOL finalized = CGImageDestinationFinalize(destination);
+
+    CFRelease(destination);
+    CFRelease(source);
+
+    if (!finalized) {
+        [[NSFileManager defaultManager] removeItemAtPath:outputURL.path error:nil];
+        return nil;
+    }
+    return outputURL;
+}
+
++ (NSArray<AVMetadataItem *> *)metadataItemsByAppendingDescription:(NSString *)albumDescription toItems:(NSArray<AVMetadataItem *> *)items {
+    NSMutableArray<AVMetadataItem *> *result = items ? [items mutableCopy] : [NSMutableArray array];
+    if (albumDescription.length == 0) {
+        return result;
+    }
+
+    AVMutableMetadataItem *quickTimeItem = [AVMutableMetadataItem metadataItem];
+    quickTimeItem.keySpace = AVMetadataKeySpaceQuickTimeMetadata;
+    quickTimeItem.key = AVMetadataQuickTimeMetadataKeyDescription;
+    quickTimeItem.value = albumDescription;
+    [result addObject:quickTimeItem];
+
+    AVMutableMetadataItem *commonItem = [AVMutableMetadataItem metadataItem];
+    commonItem.keySpace = AVMetadataKeySpaceCommon;
+    commonItem.key = AVMetadataCommonKeyDescription;
+    commonItem.value = albumDescription;
+    [result addObject:commonItem];
+
+    return result;
+}
+
++ (void)writeDescription:(NSString *)albumDescription toVideoAtURL:(NSURL *)videoURL completion:(void (^)(NSURL *outputURL))completion {
+    void (^report)(NSURL *) = ^(NSURL *outputURL) {
+        if (completion) {
+            completion(outputURL);
+        }
+    };
+
+    if (albumDescription.length == 0 || !videoURL) {
+        report(nil);
+        return;
+    }
+
+    AVURLAsset *sourceAsset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
+    AVAssetExportSession *export = [[AVAssetExportSession alloc] initWithAsset:sourceAsset presetName:AVAssetExportPresetPassthrough];
+    if (!export || ![export.supportedFileTypes containsObject:AVFileTypeQuickTimeMovie]) {
+        report(nil);
+        return;
+    }
+
+    NSString *outputName = [NSString stringWithFormat:@"dyyy_desc_%@.mov", [NSUUID UUID].UUIDString];
+    NSURL *outputURL = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:outputName];
+    [[NSFileManager defaultManager] removeItemAtPath:outputURL.path error:nil];
+
+    // 直通封装：只重写容器和元数据，不重新编码，画质与体积都不变。
+    export.outputURL = outputURL;
+    export.outputFileType = AVFileTypeQuickTimeMovie;
+    export.metadata = [self metadataItemsByAppendingDescription:albumDescription toItems:sourceAsset.metadata];
+
+    [export exportAsynchronouslyWithCompletionHandler:^{
+      if (export.status == AVAssetExportSessionStatusCompleted) {
+          report(outputURL);
+          return;
+      }
+      [[NSFileManager defaultManager] removeItemAtPath:outputURL.path error:nil];
+      report(nil);
+    }];
+}
+
+
+
 + (void)downloadLivePhoto:(NSURL *)imageURL videoURL:(NSURL *)videoURL completion:(void (^)(void))completion {
+    NSString *albumDescription = [self currentAlbumDescription];
     // 获取共享实例，确保FileLinks字典存在
     DYYYManager *manager = [DYYYManager shared];
     if (!manager.fileLinks) {
@@ -222,24 +757,24 @@
 
           dispatch_async(dispatch_get_main_queue(), ^{
             if (imageExists && videoExists) {
-                [[DYYYManager shared] saveLivePhoto:imagePath videoUrl:videoPath];
+                [[DYYYManager shared] saveLivePhoto:imagePath videoUrl:videoPath albumDescription:albumDescription];
                 if (completion) {
                     completion();
                 }
                 return;
             } else {
                 // 文件不完整，需要重新下载
-                [self startDownloadLivePhotoProcess:imageURL videoURL:videoURL uniqueKey:uniqueKey completion:completion];
+                [self startDownloadLivePhotoProcess:imageURL videoURL:videoURL uniqueKey:uniqueKey albumDescription:albumDescription completion:completion];
             }
           });
         });
     } else {
         // 没有缓存，直接开始下载
-        [self startDownloadLivePhotoProcess:imageURL videoURL:videoURL uniqueKey:uniqueKey completion:completion];
+        [self startDownloadLivePhotoProcess:imageURL videoURL:videoURL uniqueKey:uniqueKey albumDescription:albumDescription completion:completion];
     }
 }
 
-+ (void)startDownloadLivePhotoProcess:(NSURL *)imageURL videoURL:(NSURL *)videoURL uniqueKey:(NSString *)uniqueKey completion:(void (^)(void))completion {
++ (void)startDownloadLivePhotoProcess:(NSURL *)imageURL videoURL:(NSURL *)videoURL uniqueKey:(NSString *)uniqueKey albumDescription:(NSString *)albumDescription completion:(void (^)(void))completion {
     // 创建临时目录
     NSString *livePhotoPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"LivePhoto"];
 
@@ -391,7 +926,7 @@
             @try {
                 // 添加iOS版本检查
                 if (@available(iOS 15.0, *)) {
-                    [[DYYYManager shared] saveLivePhoto:imagePath videoUrl:videoPath];
+                    [[DYYYManager shared] saveLivePhoto:imagePath videoUrl:videoPath albumDescription:albumDescription];
                 }
             } @catch (NSException *exception) {
                 // 删除失败的文件
@@ -432,6 +967,8 @@
 }
 
 + (void)downloadMedia:(NSURL *)url mediaType:(MediaType)mediaType audio:(NSURL *)audioURL completion:(void (^)(BOOL success))completion {
+    // 下载一开始就取走说明文字，避免下载完时用户已翻到别的作品
+    NSString *albumDescription = [self currentAlbumDescription];
     [self downloadMediaWithProgress:url
                           mediaType:mediaType
                               audio:audioURL
@@ -469,12 +1006,14 @@
                                                                            [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
                                                                            [self saveMedia:mergedURL
                                                                                  mediaType:mediaType
+                                                                          albumDescription:albumDescription
                                                                                 completion:^(BOOL saveSuccess) {
                                                                                   notifyCompletion(saveSuccess);
                                                                                 }];
                                                                        } else {
                                                                            [self saveMedia:fileURL
                                                                                  mediaType:mediaType
+                                                                          albumDescription:albumDescription
                                                                                 completion:^(BOOL saveSuccess) {
                                                                                   notifyCompletion(saveSuccess);
                                                                                 }];
@@ -485,6 +1024,7 @@
                                    }
                                    [self saveMedia:fileURL
                                          mediaType:mediaType
+                                  albumDescription:albumDescription
                                         completion:^(BOOL saveSuccess) {
                                           notifyCompletion(saveSuccess);
                                         }];
@@ -590,6 +1130,7 @@
 + (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs
                              progress:(void (^)(NSInteger current, NSInteger total))progressBlock
                            completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion {
+    NSString *batchAlbumDescription = [self currentAlbumDescription];
     if (imageURLs.count == 0) {
         if (completion) {
             completion(0, 0);
@@ -638,6 +1179,9 @@
           [[DYYYManager shared].downloadTasks setObject:downloadTask forKey:downloadID];
           [[DYYYManager shared].taskProgressMap setObject:@0.0 forKey:downloadID];
           [[DYYYManager shared] setMediaType:MediaTypeImage forDownloadID:downloadID];
+          if (batchAlbumDescription.length > 0) {
+              [[DYYYManager shared].albumDescriptionMap setObject:batchAlbumDescription forKey:downloadID];
+          }
           [downloadTask resume];
       }
     });
@@ -940,8 +1484,10 @@
 
     if (isBatchDownload) {
         if (!moveError) {
+            NSString *batchAlbumDescription = self.albumDescriptionMap[downloadIDForTask];
             [DYYYManager saveMedia:destinationURL
                          mediaType:mediaType
+                  albumDescription:batchAlbumDescription
                         completion:^(BOOL success) {
                           [[DYYYManager shared] incrementCompletedAndUpdateProgressForBatch:batchID success:success];
                         }];
@@ -952,6 +1498,7 @@
         [self.downloadTasks removeObjectForKey:downloadIDForTask];
         [self.taskProgressMap removeObjectForKey:downloadIDForTask];
         [self.mediaTypeMap removeObjectForKey:downloadIDForTask];
+        [self.albumDescriptionMap removeObjectForKey:downloadIDForTask];
     } else {
         void (^completionBlock)(BOOL success, NSURL *fileURL) = self.completionBlocks[downloadIDForTask];
 
@@ -1033,6 +1580,10 @@
 
 // MARK: 以下都是创建保存实况的调用方法
 - (void)saveLivePhoto:(NSString *)imageSourcePath videoUrl:(NSString *)videoSourcePath {
+    [self saveLivePhoto:imageSourcePath videoUrl:videoSourcePath albumDescription:[DYYYManager currentAlbumDescription]];
+}
+
+- (void)saveLivePhoto:(NSString *)imageSourcePath videoUrl:(NSString *)videoSourcePath albumDescription:(NSString *)albumDescription {
     // 首先检查iOS版本
     if (@available(iOS 15.0, *)) {
         // iOS 15及更高版本使用原有的实现
@@ -1050,6 +1601,7 @@
           [self useAssetWriter:photoURL
                          video:videoURL
                     identifier:identifier
+              albumDescription:albumDescription
                       complete:^(BOOL success, NSString *photoFile, NSString *videoFile, NSError *error) {
                         NSURL *photo = [NSURL fileURLWithPath:photoFile];
                         NSURL *video = [NSURL fileURLWithPath:videoFile];
@@ -1079,13 +1631,13 @@
     }
 }
 
-- (void)useAssetWriter:(NSURL *)photoURL video:(NSURL *)videoURL identifier:(NSString *)identifier complete:(void (^)(BOOL success, NSString *photoFile, NSString *videoFile, NSError *error))complete {
+- (void)useAssetWriter:(NSURL *)photoURL video:(NSURL *)videoURL identifier:(NSString *)identifier albumDescription:(NSString *)albumDescription complete:(void (^)(BOOL success, NSString *photoFile, NSString *videoFile, NSError *error))complete {
     NSString *photoName = [photoURL lastPathComponent];
     NSString *photoFile = [self filePathFromTmp:photoName];
-    [self addMetadataToPhoto:photoURL outputFile:photoFile identifier:identifier];
+    [self addMetadataToPhoto:photoURL outputFile:photoFile identifier:identifier albumDescription:albumDescription];
     NSString *videoName = [videoURL lastPathComponent];
     NSString *videoFile = [self filePathFromTmp:videoName];
-    [self addMetadataToVideo:videoURL outputFile:videoFile identifier:identifier];
+    [self addMetadataToVideo:videoURL outputFile:videoFile identifier:identifier albumDescription:albumDescription];
     if (!DYYYManager.shared->group)
         return;
     dispatch_group_notify(DYYYManager.shared->group, dispatch_get_main_queue(), ^{
@@ -1099,18 +1651,22 @@
           complete(YES, photoFile, videoFile, nil);
     }];
 }
-- (void)addMetadataToPhoto:(NSURL *)photoURL outputFile:(NSString *)outputFile identifier:(NSString *)identifier {
+- (void)addMetadataToPhoto:(NSURL *)photoURL outputFile:(NSString *)outputFile identifier:(NSString *)identifier albumDescription:(NSString *)albumDescription {
     NSMutableData *data = [NSData dataWithContentsOfURL:photoURL].mutableCopy;
     UIImage *image = [UIImage imageWithData:data];
     CGImageRef imageRef = image.CGImage;
-    NSDictionary *imageMetadata = @{(NSString *)kCGImagePropertyMakerAppleDictionary : @{@"17" : identifier}};
+    NSMutableDictionary *imageMetadata = [NSMutableDictionary dictionaryWithObject:@{@"17" : identifier} forKey:(NSString *)kCGImagePropertyMakerAppleDictionary];
+    if (albumDescription.length > 0) {
+        imageMetadata[(NSString *)kCGImagePropertyTIFFDictionary] = @{(NSString *)kCGImagePropertyTIFFImageDescription : albumDescription};
+        imageMetadata[(NSString *)kCGImagePropertyIPTCDictionary] = @{(NSString *)kCGImagePropertyIPTCCaptionAbstract : albumDescription};
+    }
     CGImageDestinationRef dest = CGImageDestinationCreateWithData((CFMutableDataRef)data, kUTTypeJPEG, 1, nil);
     CGImageDestinationAddImage(dest, imageRef, (CFDictionaryRef)imageMetadata);
     CGImageDestinationFinalize(dest);
     [data writeToFile:outputFile atomically:YES];
 }
 
-- (void)addMetadataToVideo:(NSURL *)videoURL outputFile:(NSString *)outputFile identifier:(NSString *)identifier {
+- (void)addMetadataToVideo:(NSURL *)videoURL outputFile:(NSString *)outputFile identifier:(NSString *)identifier albumDescription:(NSString *)albumDescription {
     NSError *error = nil;
     AVAsset *asset = [AVAsset assetWithURL:videoURL];
     AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&error];
@@ -1120,6 +1676,7 @@
     NSMutableArray<AVMetadataItem *> *metadata = asset.metadata.mutableCopy;
     AVMetadataItem *item = [self createContentIdentifierMetadataItem:identifier];
     [metadata addObject:item];
+    metadata = [[DYYYManager metadataItemsByAppendingDescription:albumDescription toItems:metadata] mutableCopy];
     NSURL *videoFileURL = [NSURL fileURLWithPath:outputFile];
     [self deleteFile:outputFile];
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:videoFileURL fileType:AVFileTypeQuickTimeMovie error:&error];
@@ -1371,6 +1928,7 @@
 + (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos
                                  progress:(void (^)(NSInteger current, NSInteger total))progressBlock
                                completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion {
+    NSString *albumDescription = [self currentAlbumDescription];
     if (livePhotos.count == 0) {
         if (completion) {
             completion(0, 0);
@@ -1489,7 +2047,7 @@
                         // 处理照片和元数据
                         NSString *photoName = [imagePath lastPathComponent];
                         NSString *photoFile = [[DYYYManager shared] filePathFromTmp:photoName];
-                        [[DYYYManager shared] addMetadataToPhoto:[NSURL fileURLWithPath:imagePath] outputFile:photoFile identifier:identifier];
+                        [[DYYYManager shared] addMetadataToPhoto:[NSURL fileURLWithPath:imagePath] outputFile:photoFile identifier:identifier albumDescription:albumDescription];
 
                         // 处理视频和元数据
                         NSString *videoName = [videoPath lastPathComponent];
@@ -1499,6 +2057,7 @@
                         [[DYYYManager shared] addMetadataToVideoWithLocalVars:[NSURL fileURLWithPath:videoPath]
                                                                    outputFile:videoFile
                                                                    identifier:identifier
+                                                             albumDescription:albumDescription
                                                                        reader:&localReader
                                                                        writer:&localWriter
                                                                         queue:localQueue
@@ -1688,6 +2247,7 @@
 - (void)addMetadataToVideoWithLocalVars:(NSURL *)videoURL
                              outputFile:(NSString *)outputFile
                              identifier:(NSString *)identifier
+                       albumDescription:(NSString *)albumDescription
                                  reader:(AVAssetReader **)readerPtr
                                  writer:(AVAssetWriter **)writerPtr
                                   queue:(dispatch_queue_t)queue
@@ -1707,6 +2267,7 @@
     NSMutableArray<AVMetadataItem *> *metadata = asset.metadata.mutableCopy;
     AVMetadataItem *item = [self createContentIdentifierMetadataItem:identifier];
     [metadata addObject:item];
+    metadata = [[DYYYManager metadataItemsByAppendingDescription:albumDescription toItems:metadata] mutableCopy];
     NSURL *videoFileURL = [NSURL fileURLWithPath:outputFile];
     [self deleteFile:outputFile];
 

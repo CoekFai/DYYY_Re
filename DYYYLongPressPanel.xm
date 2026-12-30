@@ -265,6 +265,8 @@ static NSArray *DYYYFilterCommentShareSectionModels(NSArray *models) {
 // Modern风格长按面板（新版UI）
 %hook AWEModernLongPressPanelTableViewController
 - (NSArray *)dataArray {
+    // 面板一弹出就记下当前作品，保存到相册时带上说明文字
+    [DYYYManager setAlbumDescriptionContextWithAwemeModel:self.awemeModel];
     // 检查是否开启精简模式
     BOOL simplifyPanel = DYYYGetBool(@"DYYYSimplifyLongPressPanel");
 
@@ -996,6 +998,7 @@ static NSArray *DYYYFilterCommentShareSectionModels(NSArray *models) {
 // 经典风格长按面板
 %hook AWELongPressPanelTableViewController
 - (NSArray *)dataArray {
+    [DYYYManager setAlbumDescriptionContextWithAwemeModel:self.awemeModel];
     NSArray *originalArray = %orig;
     if (!originalArray) {
         originalArray = @[];

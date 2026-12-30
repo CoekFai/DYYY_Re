@@ -33,6 +33,11 @@
  */
 + (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType completion:(void (^)(BOOL success))completion;
 
+/** 记录当前作品信息，保存到相册时写入说明（需开启「保存作品信息」开关） */
++ (void)setAlbumDescriptionContextWithAwemeModel:(AWEAwemeModel *)awemeModel;
++ (NSString *)albumDescriptionForAwemeModel:(AWEAwemeModel *)awemeModel;
++ (void)saveMedia:(NSURL *)mediaURL mediaType:(MediaType)mediaType albumDescription:(NSString *)albumDescription completion:(void (^)(BOOL success))completion;
+
 /**
  * 保存实况照片
  * @param imageSourcePath 图片源路径
